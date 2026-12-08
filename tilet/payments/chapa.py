@@ -18,16 +18,20 @@ def _headers():
     return {"Authorization": f"Bearer {settings.CHAPA_SECRET_KEY}"}
 
 
-def initialize(*, tx_ref, amount, user, return_url):
+def initialize(*, tx_ref, amount, user, return_url, callback_url=None):
+    email = getattr(user, "email", "") or f"customer@{settings.CHAPA_FALLBACK_EMAIL_DOMAIN}"
     body = {
         "amount": str(amount),
         "currency": "ETB",
-        "email": settings.CHAPA_FALLBACK_EMAIL_DOMAIN,
-        "first_name": user.first_name,
-        "last_name": user.last_name,
+        "email": email,
+        "first_name": user.first_name or "Tilet",
+        "last_name": user.last_name or "Customer",
         "tx_ref": tx_ref,
         "return_url": return_url,
     }
+    if callback_url:
+        body["callback_url"] = callback_url
+
     try:
         response = requests.post(
             f"{BASE_URL}/transaction/initialize", json=body, headers=_headers(), timeout=15
