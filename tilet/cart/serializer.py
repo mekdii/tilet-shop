@@ -10,12 +10,18 @@ class CartItemSerializer(serializers.ModelSerializer):
     unit_price = serializers.DecimalField(source="variant.product.price", max_digits=10, decimal_places=2, read_only=True)
     in_stock = serializers.IntegerField(source="variant.stock", read_only=True)
     subtotal= serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    image = serializers.SerializerMethodField()
 
     class Meta:
         model = CartItem
-        fields = ["id", "variant", "product_name", "color", "size", "unit_price", "quantity", "in_stock", "subtotal"]
+        fields = ["id", "variant", "product_name", "color", "size", "unit_price", "quantity", "in_stock", "subtotal", "image"]
 
-
+    def get_image(self, obj):
+        first_img = obj.variant.product.images.first()
+        if not first_img or not first_img.image:
+            return ""
+        request = self.context.get("request")
+        return request.build_absolute_uri(first_img.image.url) if request else first_img.image.url
 class CartSerializer(serializers.ModelSerializer):
     items = CartItemSerializer(many=True, read_only=True)
     total = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
