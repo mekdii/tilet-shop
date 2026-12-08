@@ -49,7 +49,7 @@ def place_order(*, user, address, items):
             subtotal +=unit_price * qty
             weight += variant.product.weight_grams * qty
 
-        order.shipping_fee = zone.free_for(subtotal, weight)
+        order.shipping_fee = zone.fee_for(subtotal, weight)
         order.save(update_fields=["shipping_fee"])
    
     return order
