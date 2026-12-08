@@ -28,32 +28,37 @@ class ChapaIntiateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        serializer = IntiatePaymentSerializer(data=request.data , context={"request": request})
+        serializer = IntiatePaymentSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         order = serializer.validated_data["order"]
 
-        tx_reference = f"tilet-{order.id}-{uuid.uuid4().hex[:12]}"
         if order.currency != settings.BASE_CURRENCY:
             raise ValidationError("Orders in this currency are paid by card.")
 
-        amount = Decimal(order.total).quantize(Decimal("0.01")) # the server decides
+        tx_reference = f"tilet-{order.id}-{uuid.uuid4().hex[:12]}"
+        amount = Decimal(order.total).quantize(Decimal("0.01"))
 
-        payment = Payment.objects.create(order=order,  provider= Payment.Provider.CHAPA, 
-                                         
-                            reference= tx_reference, amount=amount, currency=order.currency,)
+        payment = Payment.objects.create(
+            order=order,
+            provider=Payment.Provider.CHAPA,
+            reference=tx_reference,
+            amount=amount,
+            currency=order.currency,
+        )
 
         try:
             checkout_url = chapa.initialize(
-                tx_ref=tx_reference, amount=amount, user=request.user,
-                return_url=f"{settings.FRONTEND_URL}/payment/return?reference={tx_reference}"
+                tx_ref=tx_reference,
+                amount=amount,
+                user=request.user,
+                return_url=f"{settings.FRONTEND_URL}/payment/return?reference={tx_reference}",
+                callback_url=request.build_absolute_uri("/api/payments/chapa/webhook/"),
             )
         except Exception:
             payment.status = Payment.Status.FAILED
             payment.save(update_fields=["status"])
             raise
         return Response({"checkout_url": checkout_url, "reference": tx_reference}, status=201)
-
-
 
 
 class ChapaVerifyView(APIView):
@@ -81,12 +86,18 @@ class ChapaVerifyView(APIView):
 
 
 class ChapaWebhookView(APIView):
-    authentication_classes = [] # public : security is the signature
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
-        signature = request.headers.get("x-chapa-signature", "")
-        expected = hmac.new(settings.CHAPA_SECRET_KEY.encode(), request.body, hashlib.sha256).hexdigest()
+        signature = (
+            request.headers.get("Chapa-Signature")
+            or request.headers.get("x-chapa-signature")
+            or ""
+        )
+        expected = hmac.new(
+            settings.CHAPA_SECRET_KEY.encode(), request.body, hashlib.sha256
+        ).hexdigest()
 
         if not signature or not hmac.compare_digest(signature, expected):
             return Response(status=400)
@@ -96,11 +107,13 @@ class ChapaWebhookView(APIView):
         except ValueError:
             return Response(status=400)
 
-        paymnet= Payment.objects.filter(provider=Payment.Provider.CHAPA, reference= reference).first()
+        payment = Payment.objects.filter(
+            provider=Payment.Provider.CHAPA, reference=reference
+        ).first()
 
-        if paymnet:
-            confirm_chapa_payment(paymnet)
-        return Response(status=200) 
+        if payment:
+            confirm_chapa_payment(payment)
+        return Response(status=200)
 
 
 # ----------------- Stripe------------------
@@ -154,29 +167,62 @@ class StripeWebhookView(APIView):
     def post(self, request):
         try:
             event = stripe.Webhook.construct_event(
-                request.body , 
+                request.body,
                 request.headers.get("Stripe-Signature", ""),
-                settings.STRIPE_WEBHOOK_SECRET
+                settings.STRIPE_WEBHOOK_SECRET,
             )
         except (ValueError, stripe.SignatureVerificationError):
             return Response(status=400)
-
 
         if event["type"] in (
             "checkout.session.completed",
             "checkout.session.async_payment_succeeded",
         ):
             session = event["data"]["object"]
-            currency = Currency.objects.get(code=payment.currency)
-            if session["payment_status"] == "paid":
-                payment = Payment.objects.filter(provider=Payment.Provider.STRIPE, reference=session["id"]).first(
-
-                )
-                if(
-                    payment and session["amount_total"] == currency.to_minor_units(payment.amount)
-                    and  session["currency"].upper() == payment.currency
-                ):
-                    mark_payment_succeeded(payment.pk)
+            if session.get("payment_status") == "paid":
+                payment = Payment.objects.filter(
+                    provider=Payment.Provider.STRIPE,
+                    reference=session["id"],
+                ).first()
+                if payment:
+                    currency = Currency.objects.get(code=payment.currency)
+                    if (
+                        session.get("amount_total") == currency.to_minor_units(payment.amount)
+                        and session.get("currency", "").upper() == payment.currency
+                    ):
+                        mark_payment_succeeded(payment.pk)
 
         return Response(status=200)
-    
+
+
+
+class StripeVerifyView(APIView):
+    """Frontend calls this after returning from Stripe Checkout."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        payment = Payment.objects.select_related("order").filter(
+            provider=Payment.Provider.STRIPE,
+            reference=request.data.get("reference"),
+            order__user=request.user,
+        ).first()
+
+        if payment is None:
+            raise NotFound("Payment not found")
+
+        if payment.status != Payment.Status.SUCCEEDED:
+            session = stripe.checkout.Session.retrieve(payment.reference)
+            currency = Currency.objects.get(code=payment.currency)
+            if (
+                session.payment_status == "paid"
+                and session.amount_total == currency.to_minor_units(payment.amount)
+                and session.currency.upper() == payment.currency
+            ):
+                mark_payment_succeeded(payment.pk)
+
+        payment.refresh_from_db()
+        payment.order.refresh_from_db()
+        return Response({
+            "payment_status": payment.status,
+            "order_status": payment.order.status,
+        })
