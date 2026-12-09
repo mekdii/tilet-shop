@@ -19,7 +19,7 @@ def _headers():
 
 
 def initialize(*, tx_ref, amount, user, return_url, callback_url=None):
-    email = getattr(user, "email", "") or f"customer@{settings.CHAPA_FALLBACK_EMAIL_DOMAIN}"
+    email = getattr(user, "email", "") or "mekdesgenetu9797@gmail.com"
     body = {
         "amount": str(amount),
         "currency": "ETB",
