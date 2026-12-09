@@ -3,7 +3,8 @@ import hmac
 import json
 import uuid
 import stripe
-
+from rest_framework import status
+from rest_framework.exceptions import NotFound
 from django.shortcuts import render
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -62,24 +63,46 @@ class ChapaIntiateView(APIView):
 
 
 class ChapaVerifyView(APIView):
-    """the front end calls this after the customer returns from chapa"""
+    """The frontend calls this after the customer returns from Chapa."""
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        payment = Payment.objects.select_related("order").filter(
-            provider=Payment.Provider.CHAPA,
-            reference = request.data.get("reference"),
-            order__user=request.user
-        ).first()
+        reference = (request.data.get("reference") or "").strip()
+        if not reference:
+            return Response(
+                {"detail": "reference is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = (
+            Payment.objects.select_related("order")
+            .filter(
+                provider=Payment.Provider.CHAPA,
+                reference=reference,
+                order__user=request.user,
+            )
+            .first()
+        )
 
         if payment is None:
             raise NotFound("Payment not found")
 
-        payment = confirm_chapa_payment(payment)
+        try:
+            payment = confirm_chapa_payment(payment)
+        except chapa.PaymentProviderError as exc:
+            return Response(
+                {"detail": str(exc) or "Unable to verify payment with Chapa."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
         payment.order.refresh_from_db()
-        return Response({"payment_status": payment.status, "order_status": payment.order.status})
-
-
+        return Response(
+            {
+                "payment_status": payment.status,
+                "order_status": payment.order.status,
+            },
+            status=status.HTTP_200_OK,
+        )
     
         
 
@@ -88,6 +111,26 @@ class ChapaVerifyView(APIView):
 class ChapaWebhookView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+
+    def get(self, request):
+        tx_ref = (
+            request.query_params.get("trx_ref")
+            or request.query_params.get("tx_ref")
+            or ""
+        ).strip()
+        if not tx_ref:
+            return Response({"detail": "Missing trx_ref"}, status=400)
+
+        # Verify server-to-server with Chapa before marking paid
+        try:
+            verified = chapa.verify(tx_ref)
+        except Exception:
+            return Response({"detail": "Verification failed"}, status=502)
+
+        if verified:
+            mark_payment_succeeded(reference=tx_ref)
+
+        return Response({"status": "ok"}, status=200)
 
     def post(self, request):
         signature = (
